@@ -1,0 +1,17 @@
+# Render blueprint (files only, nothing deployed yet).
+# Create a free/cheap Web Service from this repo, or use the blueprint.
+services:
+  - type: web
+    name: call-before-you-send
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: PUBLIC_HOST
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
