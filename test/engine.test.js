@@ -93,7 +93,7 @@ test('unclear answers reprompt, then move on instead of looping forever', async 
   assert.ok(r.replies.join(' ').length > 0);
 });
 
-test('silence is patient in story stage, then ends politely', async () => {
+test('silence reprompts once, then example, then ends politely', async () => {
   const engine = new ScamCheckEngine();
   engine.greeting();
   let r = engine.handleSilence();
@@ -101,8 +101,7 @@ test('silence is patient in story stage, then ends politely', async () => {
   assert.match(r.replies.join(' '), /listening/i);
   r = engine.handleSilence();
   assert.equal(r.endCall, false);
-  r = engine.handleSilence();
-  assert.equal(r.endCall, false);
+  assert.match(r.replies.join(' '), /For example/i);
   r = engine.handleSilence();
   assert.equal(r.endCall, true);
   assert.match(r.replies.join(' '), /goodbye/i);

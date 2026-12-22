@@ -208,20 +208,35 @@ test('unclear answer and dtmf digit work over the relay', async (t) => {
   await call.waitForText(/promise you profit|stay on the phone|Last check|verdict|key press/i);
 });
 
-test('partial prompts are ignored until the final transcript', async (t) => {
+test('partial-only story is promoted when no final transcript arrives', async (t) => {
   const port = await startServer(t);
   const call = await connect(port);
   t.after(() => call.ws.close());
   setup(call);
 
-  call.send({ type: 'prompt', voicePrompt: 'A man called saying', lang: 'en-US', last: false });
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(call.messages.filter((m) => m.type === 'text').length, 0);
+  // Live-test failure shape: only partials, never a final prompt.
+  call.send({ type: 'prompt', voicePrompt: 'A man called saying he is from my bank', lang: 'en-US', last: false });
+  call.send({ type: 'prompt', voicePrompt: 'A man called saying he is from my bank and told me to move money to a safe account urgently', lang: 'en-US', last: false });
+  const spoken = await call.waitForText(/I heard you say/i, 6000);
+  assert.match(spoken, /safe account/i);
 
-  prompt(call, 'A man called saying he is from the IRS and I will be arrested unless I pay by gift cards today.');
-  await call.waitForText(/I heard you say/i);
+  // Late duplicate final must not be answered a second time.
+  const before = call.messages.filter((m) => m.type === 'text').length;
+  prompt(call, 'A man called saying he is from my bank and told me to move money to a safe account urgently.');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(call.messages.filter((m) => m.type === 'text').length, before);
+
   prompt(call, 'that is all');
   await call.waitForText(/heard your full story/i);
+});
+
+test('prompt without last flag is treated as final', async (t) => {
+  const port = await startServer(t);
+  const call = await connect(port);
+  t.after(() => call.ws.close());
+  setup(call);
+  call.send({ type: 'prompt', voicePrompt: 'Someone on WhatsApp promised guaranteed profit if I send Bitcoin today.', lang: 'en-US' });
+  await call.waitForText(/I heard you say/i);
 });
 
 test('voice webhook returns ConversationRelay TwiML with greeting', async (t) => {
@@ -234,9 +249,10 @@ test('voice webhook returns ConversationRelay TwiML with greeting', async (t) =>
   assert.match(xml, /dtmfDetection="true"/);
   assert.match(xml, /interruptible="any"/);
   assert.match(xml, /welcomeGreetingInterruptible="any"/);
-  assert.match(xml, /speechTimeout="3500"/);
+  assert.match(xml, /speechTimeout="1000"/);
   assert.match(xml, /partialPrompts="true"/);
-  assert.match(xml, /reportInputDuringAgentSpeech="any"/);
+  assert.ok(!xml.includes('reportInputDuringAgentSpeech'), 'invalid boolean attr removed');
+  assert.ok(!xml.includes('interruptSensitivity'), 'unproven attr removed');
   assert.match(xml, /Take your time/);
   assert.ok(!xml.includes('—'), 'TwiML contains an em dash');
 });
