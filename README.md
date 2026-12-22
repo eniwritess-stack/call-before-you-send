@@ -28,8 +28,9 @@ Websocket wss://your-host/relay exchanges JSON messages:
   app -> Twilio : text tokens (spoken), end
         |
         v
-Rule-based dialogue engine scores scam red flags, asks follow-ups,
-gives verdict + reasons + safe next steps + Pidgin recap.
+Caller-first dialogue engine hears the full complaint, reflects it back,
+asks at least three follow-up checks, then gives verdict + reasons +
+safe next steps + Pidgin recap. No verdict on the opening story alone.
 ```
 
 Architecture:
@@ -41,14 +42,18 @@ Architecture:
   including the welcome greeting with the not-a-bank disclaimer,
   `dtmfDetection`, `interruptible="any"`, voice/language/hints from env.
 - `src/relay.js`: Conversation Relay websocket protocol handler. Final
-  prompts drive the dialogue, partial prompts are ignored, interrupts stop
+  prompts drive the dialogue, partial prompts keep the agent silent while
+  the caller is mid-story, interrupts hand the floor to the caller
   without advancing state, DTMF digits answer yes/no questions, and a
-  silence timer reprompts because Conversation Relay sends no message
-  while the caller is silent.
-- `src/engine.js`: transport-agnostic dialogue engine. Story intake,
-  adaptive follow-up questions (who, channel, urgency/secrecy, payment
-  method, amount, promised returns, stay-on-phone pressure, independent
-  verification), unclear-answer reprompts, silence handling, verdict.
+  patient silence timer (25s in story stages, counted only after agent
+  speech should have finished) reprompts because Conversation Relay
+  sends no message while the caller is silent.
+- `src/engine.js`: transport-agnostic caller-first dialogue engine. Short
+  greeting, full story intake with reflection and a chance to add more
+  (say "that is all" to finish), then adaptive follow-up questions (who,
+  channel, urgency/secrecy, payment method, amount, promised returns,
+  stay-on-phone pressure, independent verification), at least three
+  checks before any verdict, unclear-answer reprompts, silence handling.
 - `src/patterns.js`: the scam red-flag library. 21 weighted patterns
   across payment methods, pressure tactics, impersonation, too-good
   offers, and access requests (codes, remote access, safe-account moves).
@@ -123,7 +128,7 @@ See `.env.example`. The important ones:
 | `TWILIO_AUTH_TOKEN` | Enables `X-Twilio-Signature` validation. Set in production |
 | `TWILIO_TTS_PROVIDER`, `TWILIO_VOICE`, `TWILIO_LANGUAGE` | Text-to-speech settings |
 | `TWILIO_TRANSCRIPTION_PROVIDER`, `TWILIO_SPEECH_MODEL` | Speech-to-text settings |
-| `SILENCE_TIMEOUT_MS` | Caller silence before a reprompt (default 12000) |
+| `SILENCE_TIMEOUT_MS` | Base caller silence before a reprompt (default 25000; story stages 25s, questions 18s) |
 | `LLM_API_KEY`, `LLM_API_URL`, `LLM_MODEL` | Optional LLM enrichment, off by default |
 
 ## Twilio console setup
@@ -139,9 +144,11 @@ See `.env.example`. The important ones:
    `https://your-host/voice`, HTTP POST.
 5. Set `PUBLIC_HOST=your-host` and `TWILIO_AUTH_TOKEN` in the server
    environment, then restart.
-6. Call the number. You should hear the greeting, then describe a test
-   request, for example: "A man called saying he is from my bank and told
-   me to move money to a safe account right now and keep it secret."
+6. Call the number. You should hear the short greeting inviting your
+   story. Describe a test request in full, for example: "A man called
+   saying he is from my bank and told me to move money to a safe account
+   right now and keep it secret." The agent reflects it back and asks if
+   there is more. Say "that is all", then answer the follow-up checks.
 7. If the greeting does not play, check the voice and language pair in
    the console and in Twilio error logs (error 64106 means an unsupported
    voice/language combination for the chosen provider).
