@@ -36,12 +36,13 @@ function buildTwiml(env = process.env, host) {
     env.TWILIO_HINTS ||
     'Zelle, gift card, wire transfer, Bitcoin, USDT, WhatsApp, one-time code, safe account, Pidgin';
 
-  // Caller-first turn taking: the caller can interrupt the greeting and
-  // any agent speech at any time, end-of-turn waits patiently through
-  // pauses while they tell their story (speechTimeout 3500ms, within
-  // Twilio's 600 to 5000 range), partial transcripts keep our silence
-  // timer from firing mid-story, and input during agent speech is
-  // reported so barging in is always heard.
+  // Proven, minimal attribute set. Live test 22 Dec 2026: adding
+  // speechTimeout 3500, interruptSensitivity high,
+  // reportInputDuringAgentSpeech "any" (not a boolean) and
+  // ignoreBackchannel false coincided with no final prompt ever being
+  // processed. Those are removed. speechTimeout is short (1000ms) so
+  // end-of-turn finalizes quickly, partialPrompts stays on, and the
+  // relay promotes a buffered partial if no final arrives.
   const attrs = [
     ['url', relayUrl],
     ['welcomeGreeting', GREETING],
@@ -53,11 +54,8 @@ function buildTwiml(env = process.env, host) {
     ['speechModel', speechModel],
     ['dtmfDetection', 'true'],
     ['interruptible', 'any'],
-    ['interruptSensitivity', env.TWILIO_INTERRUPT_SENSITIVITY || 'high'],
-    ['reportInputDuringAgentSpeech', 'any'],
-    ['ignoreBackchannel', 'false'],
     ['partialPrompts', 'true'],
-    ['speechTimeout', env.TWILIO_SPEECH_TIMEOUT_MS || '3500'],
+    ['speechTimeout', env.TWILIO_SPEECH_TIMEOUT_MS || '1000'],
     ['profanityFilter', 'false'],
     ['hints', hints],
   ]

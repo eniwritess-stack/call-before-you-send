@@ -252,7 +252,7 @@ class ScamCheckEngine {
       );
     }
 
-    if (REPEAT_ASK.test(text) && this.lastSpoken) {
+    if (REPEAT_ASK.test(text) && this.lastSpoken && this.stage !== 'story') {
       return this.reply('Of course. ' + this.lastSpoken);
     }
 
@@ -408,7 +408,14 @@ class ScamCheckEngine {
    */
   handleSilence() {
     this.silences += 1;
-    const limit = this.stage === 'story' || this.stage === 'story-more' ? 4 : 3;
+    // Never loop "I am listening": one reprompt, one example prompt,
+    // then end (story) or move on (story already heard).
+    if (this.stage === 'story-more' && this.silences >= 2) {
+      return this.startQuestions(
+        'Thank you, I have heard your story. Now a few short checks, one at a time, before I give you any advice.'
+      );
+    }
+    const limit = 3;
     if (this.silences >= limit) {
       this.stage = 'done';
       return this.reply(
@@ -417,6 +424,11 @@ class ScamCheckEngine {
       );
     }
     if (this.stage === 'story') {
+      if (this.silences >= 2) {
+        return this.reply(
+          'Please tell me in one or two sentences. For example: "My bank called and told me to move money to a safe account." What happened to you?'
+        );
+      }
       return this.reply(
         'I am still here, and I am listening. Take your time, then tell me what happened, in your own words.'
       );
