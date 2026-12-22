@@ -107,7 +107,9 @@ test('full scam call over the relay websocket ends with likely-scam verdict', as
     call,
     'A man called saying he is from my bank security team. My account will be frozen unless I move my money to a safe account right now and keep it secret.'
   );
-  await call.waitForText(/warning signs|quick checks/i);
+  await call.waitForText(/I heard you say/i);
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story/i);
 
   // Answer follow-ups until the verdict arrives.
   for (let i = 0; i < 8; i += 1) {
@@ -142,7 +144,9 @@ test('full safe call over the relay websocket ends probably fine', async (t) => 
     call,
     'My sister asked me to send her share of our mum birthday gift by normal bank transfer this week. No rush.'
   );
-  await call.waitForText(/quick checks/i);
+  await call.waitForText(/I heard you say/i);
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story/i);
 
   // Answer each follow-up in order: channel, urgency, amount, returns,
   // stay-on-phone, verified.
@@ -169,7 +173,9 @@ test('interrupt message is handled and the next prompt still drives dialogue', a
   setup(call);
 
   prompt(call, 'A stranger on WhatsApp promised guaranteed profit if I send Bitcoin today.');
-  await call.waitForText(/warning signs|quick checks/i);
+  await call.waitForText(/I heard you say/i);
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story/i);
 
   call.send({
     type: 'interrupt',
@@ -193,7 +199,9 @@ test('unclear answer and dtmf digit work over the relay', async (t) => {
   await call.waitForText(/did not catch/i);
 
   prompt(call, 'My landlord emailed asking for rent by bank transfer, 800 dollars.');
-  await call.waitForText(/quick checks|Are they rushing/i);
+  await call.waitForText(/I heard you say/i);
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story|Are they rushing/i);
 
   call.send({ type: 'dtmf', digit: '2' });
   // After a keypad no, the agent asks the next thing or repeats guidance.
@@ -211,7 +219,9 @@ test('partial prompts are ignored until the final transcript', async (t) => {
   assert.equal(call.messages.filter((m) => m.type === 'text').length, 0);
 
   prompt(call, 'A man called saying he is from the IRS and I will be arrested unless I pay by gift cards today.');
-  await call.waitForText(/warning signs|quick checks/i);
+  await call.waitForText(/I heard you say/i);
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story/i);
 });
 
 test('voice webhook returns ConversationRelay TwiML with greeting', async (t) => {
@@ -223,5 +233,10 @@ test('voice webhook returns ConversationRelay TwiML with greeting', async (t) =>
   assert.match(xml, /welcomeGreeting="Hello, this is Call Before You Send/);
   assert.match(xml, /dtmfDetection="true"/);
   assert.match(xml, /interruptible="any"/);
+  assert.match(xml, /welcomeGreetingInterruptible="any"/);
+  assert.match(xml, /speechTimeout="3500"/);
+  assert.match(xml, /partialPrompts="true"/);
+  assert.match(xml, /reportInputDuringAgentSpeech="any"/);
+  assert.match(xml, /Take your time/);
   assert.ok(!xml.includes('—'), 'TwiML contains an em dash');
 });
