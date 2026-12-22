@@ -22,10 +22,28 @@ const { createLlmAdapter } = require('./llm-adapter');
  *
  * Silence: Conversation Relay sends no prompt at all while the caller is
  * silent, so this handler runs its own timer after every agent turn and
- * reprompts through the engine.
+ * reprompts through the engine. The timer is deliberately patient and
+ * starts counting only after the agent's own speech should have
+ * finished, so it never talks over the greeting, a question, or a
+ * caller who is gathering their thoughts before telling their story.
  */
 
-const SILENCE_MS = Number(process.env.SILENCE_TIMEOUT_MS || 12000);
+// Base quiet time allowed after the agent finishes speaking, per stage.
+// Story stages get the longest: the caller speaks first, in full.
+const SILENCE_MS = Number(process.env.SILENCE_TIMEOUT_MS || 25000);
+const STAGE_SILENCE_MS = {
+  story: 25000,
+  'story-more': 25000,
+  questions: 18000,
+  done: 20000,
+};
+
+/** Rough TTS duration, so silence timing starts after playback ends. */
+function estimateSpeechMs(text) {
+  const chars = String(text || '').length;
+  // About 14 characters per second of spoken English, plus a beat.
+  return Math.ceil((chars / 14) * 1000) + 600;
+}
 
 function sendText(ws, token, opts = {}) {
   if (ws.readyState !== ws.OPEN) return;
@@ -65,13 +83,19 @@ function handleConnection(ws, req, options = {}) {
     silenceTimer = null;
   }
 
-  function armSilence() {
+  function baseSilenceMs() {
+    if (options.silenceMs) return silenceMs;
+    return STAGE_SILENCE_MS[engine.stage] || SILENCE_MS;
+  }
+
+  function armSilence(delayMs) {
     clearSilence();
     if (ended) return;
+    const wait = typeof delayMs === 'number' ? delayMs : baseSilenceMs();
     silenceTimer = setTimeout(async () => {
       const result = engine.handleSilence();
       await speak(result);
-    }, silenceMs);
+    }, wait);
     if (silenceTimer.unref) silenceTimer.unref();
   }
 
@@ -97,7 +121,9 @@ function handleConnection(ws, req, options = {}) {
       }, 400).unref?.();
       return;
     }
-    armSilence();
+    // Wait for our own speech to finish, then allow patient quiet time
+    // for the caller to think and answer. Never reprompt over playback.
+    armSilence(estimateSpeechMs(replies.join(' ')) + baseSilenceMs());
   }
 
   ws.on('message', async (raw) => {
@@ -113,15 +139,21 @@ function handleConnection(ws, req, options = {}) {
         case 'setup': {
           callSid = msg.callSid || null;
           // The welcome greeting is spoken by Twilio from TwiML, so we do
-          // not send another opening line here. We only arm the silence
-          // timer in case the caller says nothing after the greeting.
+          // not send another opening line here. Arm silence only for
+          // after the greeting should have finished, plus patient time
+          // for the caller to start telling their story.
           engine.lastSpoken = engine.greeting();
-          armSilence();
+          armSilence(estimateSpeechMs(engine.lastSpoken) + baseSilenceMs());
           break;
         }
         case 'prompt': {
           clearSilence();
-          if (msg.last === false) break; // partial transcript, wait for final
+          if (msg.last === false) {
+            // Caller is mid-story. Stay silent and keep waiting; only
+            // the final transcript drives the dialogue.
+            armSilence(30000);
+            break;
+          }
           const result = await engine.handleText(msg.voicePrompt || '');
           await speak(result);
           break;
@@ -133,11 +165,11 @@ function handleConnection(ws, req, options = {}) {
           break;
         }
         case 'interrupt': {
-          // Twilio already stopped playback. Do not advance the dialogue;
-          // the caller's next prompt is their answer. Rearm silence in
-          // case they interrupted and then say nothing.
+          // Twilio already stopped playback. The caller has the floor:
+          // say nothing, do not advance, and wait patiently for their
+          // words. Their next prompt is them speaking first.
           engine.handleInterrupt(msg.utteranceUntilInterrupt);
-          armSilence();
+          armSilence(30000);
           break;
         }
         case 'error': {
@@ -170,4 +202,4 @@ function handleConnection(ws, req, options = {}) {
   return { engine, getCallSid: () => callSid };
 }
 
-module.exports = { handleConnection, tokenize, sendText, sendEnd };
+module.exports = { handleConnection, tokenize, sendText, sendEnd, estimateSpeechMs, STAGE_SILENCE_MS };

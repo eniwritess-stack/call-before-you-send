@@ -20,9 +20,39 @@ const { PATTERNS } = require('./patterns');
  * the verdict so behaviour is testable and predictable on a live call.
  */
 
+// Caller-first greeting: short, then hand the floor to the caller. The
+// agent must hear the full complaint before it asks checks or concludes.
 const GREETING =
   'Hello, this is Call Before You Send. I am not your bank, and I will never ask for account numbers, passwords or codes. ' +
-  'Tell me, in your own words: who is asking you for money, and what did they ask you to do?';
+  'Please tell me what happened, in your own words. Take your time. I am listening, and I will not decide anything until you finish.';
+
+// A verdict is never allowed on the opening story alone. At least this
+// many follow-up checks must be asked first, even when the story already
+// seems to answer them (they are then asked as confirmations).
+const MIN_FOLLOWUPS = 3;
+
+// Key checks used as confirmations when the story already covers the
+// ordinary questions, so the minimum above is always reachable.
+const CONFIRM_QUESTIONS = [
+  {
+    id: 'confirm-urgency',
+    text: 'Just to confirm from your story: are they rushing you, or telling you to keep this secret? Say yes or no, or press 1 for yes and 2 for no.',
+    yesNo: true,
+    onYes: ['urgency'],
+  },
+  {
+    id: 'confirm-stayOnPhone',
+    text: 'And to confirm: are they pressuring you to stay on the phone with them while you pay? Say yes or no, or press 1 for yes and 2 for no.',
+    yesNo: true,
+    onYes: ['stay-on-phone'],
+  },
+  {
+    id: 'confirm-verified',
+    text: 'Last confirmation. Have you verified this yourself, for example by calling the person or company back on a number you already trust? Say yes or no, or press 1 for yes and 2 for no.',
+    yesNo: true,
+    onNo: ['unverified'],
+  },
+];
 
 const QUESTIONS = [
   {
@@ -86,6 +116,8 @@ const PIDGIN_ASK = /\b(pidgin|naija|broken english)\b/i;
 const REPEAT_ASK = /\b(repeat|say (that|it) again|come again|didn'?t (hear|catch)|what did you say)\b/i;
 const STOP_ASK = /\b(stop|end (the )?call|hang up|goodbye|bye|that'?s all|no thanks)\b/i;
 const ALREADY_SENT = /\b(already (sent|paid|transferred|gave)|i (sent|paid) (it|them|the money)|money (has|is) (gone|sent))\b/i;
+// Caller signals they have finished telling their story.
+const STORY_DONE = /^(that'?s (all|it|everything)|that is (all|it|everything)|i'?m done|i am done|done|finished|nothing (else|more)|no more|no,? that'?s (all|it)|correct|that'?s right|yes,? that'?s (all|right|correct)|go ahead|continue|ask (me|your questions)|you can ask)\b/i;
 
 function parseYesNo(text) {
   const t = String(text || '').trim();
@@ -104,16 +136,23 @@ class ScamCheckEngine {
   }
 
   reset() {
-    this.stage = 'story'; // story -> questions -> verdict -> done
+    // story -> story-more (caller adds / confirms finished) -> questions
+    // -> verdict -> done. The caller always speaks first, in full.
+    this.stage = 'story';
     this.transcript = [];
+    this.storyParts = []; // caller's own story turns, before any checks
+    this.storyAdditions = 0;
     this.flags = new Map(); // id -> flag
     this.answers = {};
     this.questionIndex = -1;
+    this.confirmIndex = -1;
+    this.questionsAsked = 0;
     this.currentQuestion = null;
     this.reprompts = 0;
     this.silences = 0;
     this.lastSpoken = '';
     this.interrupted = false;
+    this.awaitingCallerAfterInterrupt = false;
     this.alreadySent = false;
     this.verdict = null;
   }
@@ -170,11 +209,32 @@ class ScamCheckEngine {
       // Skip a yes/no question if its flag is already raised by the story.
       if (q.onYes && q.onYes.some((id) => this.flags.has(id))) continue;
       this.currentQuestion = q;
+      this.questionsAsked += 1;
+      this.reprompts = 0;
+      return q;
+    }
+    // Ordinary questions exhausted. If fewer than MIN_FOLLOWUPS checks
+    // have been asked, the story alone must not produce a verdict, so
+    // ask the key checks as confirmations of what the caller said.
+    while (
+      this.questionsAsked < MIN_FOLLOWUPS &&
+      this.confirmIndex + 1 < CONFIRM_QUESTIONS.length
+    ) {
+      this.confirmIndex += 1;
+      const q = CONFIRM_QUESTIONS[this.confirmIndex];
+      if (this.answers[q.id] !== undefined) continue;
+      this.currentQuestion = q;
+      this.questionsAsked += 1;
       this.reprompts = 0;
       return q;
     }
     this.currentQuestion = null;
     return null;
+  }
+
+  /** True only when a verdict is allowed: story heard + key checks asked. */
+  readyForVerdict() {
+    return this.storyParts.length > 0 && this.questionsAsked >= MIN_FOLLOWUPS;
   }
 
   /** Main entry: caller said something (final transcript). */
@@ -184,7 +244,7 @@ class ScamCheckEngine {
 
     if (!text || UNCLEAR.test(text)) return this.handleUnclear();
 
-    if (STOP_ASK.test(text) && this.stage !== 'story') {
+    if (STOP_ASK.test(text) && this.stage !== 'story' && this.stage !== 'story-more') {
       this.stage = 'done';
       return this.reply(
         'Okay, I will end here. Remember: if anyone rushes you to send money, stop and verify first. Stay safe. Goodbye.',
@@ -200,19 +260,73 @@ class ScamCheckEngine {
       return this.reply(this.pidginRecap());
     }
 
+    const interruptedTurn = this.awaitingCallerAfterInterrupt;
+    this.awaitingCallerAfterInterrupt = false;
+
     this.transcript.push(text);
     this.scan(text);
     await this.maybeLlmEnrich(text);
 
     if (this.stage === 'story') {
-      this.stage = 'questions';
-      const ack = this.acknowledge();
-      const q = this.nextQuestion();
-      if (!q) return this.giveVerdict(ack);
-      return this.reply(ack + ' ' + q.text);
+      // Caller speaks first, in full. Reflect what they said and invite
+      // anything else before any check question or conclusion.
+      this.storyParts.push(text);
+      this.stage = 'story-more';
+      this.reprompts = 0;
+      return this.reply(
+        this.reflectStory(text) +
+          ' Before I ask anything, is there more you want to tell me? ' +
+          'Please add anything else, or say "that is all" when you have finished.'
+      );
+    }
+
+    if (this.stage === 'story-more') {
+      if (STORY_DONE.test(text)) {
+        return this.startQuestions(
+          'Thank you, I have heard your full story. Now I will ask a few short checks, one at a time, before I give you any advice.'
+        );
+      }
+      if (/^(yes|yeah|yep)$/i.test(text)) {
+        return this.reply(
+          'Please go ahead, I am listening. Tell me the rest, or say "that is all" when you have finished.'
+        );
+      }
+      // Anything else is the caller adding to their complaint. Hear it,
+      // reflect it, and only move on after a couple of additions so the
+      // call cannot loop forever.
+      this.storyParts.push(text);
+      this.storyAdditions += 1;
+      if (this.storyAdditions >= 2) {
+        return this.startQuestions(
+          this.reflectStory(text) +
+            ' Thank you, I have added that to your story. Now a few short checks, one at a time, before I give you any advice.'
+        );
+      }
+      return this.reply(
+        this.reflectStory(text) +
+          ' Is there anything else you want to add? Please tell me more, or say "that is all" when you have finished.'
+      );
     }
 
     if (this.stage === 'questions' && this.currentQuestion) {
+      // Caller barged in to add to their complaint rather than answer.
+      // A longer statement that is not a yes/no is heard as more story,
+      // then the pending check is asked again. Never force it into an
+      // answer it is not.
+      const wordCount = text.split(/\s+/).filter(Boolean).length;
+      if (
+        interruptedTurn &&
+        wordCount >= 6 &&
+        parseYesNo(text) === null &&
+        !STORY_DONE.test(text)
+      ) {
+        this.storyParts.push(text);
+        return this.reply(
+          this.reflectStory(text) +
+            ' Thank you for adding that. Back to my check: ' +
+            this.currentQuestion.text
+        );
+      }
       const q = this.currentQuestion;
       if (q.yesNo) {
         const answer = parseYesNo(text);
@@ -258,31 +372,44 @@ class ScamCheckEngine {
       if (digit === '1') return this.handleText('yes');
       if (digit === '2') return this.handleText('no');
     }
+    if (this.stage === 'story' || this.stage === 'story-more') {
+      return this.reply(
+        'I am listening. Please tell me what happened in your own words, and say "that is all" when you have finished.'
+      );
+    }
     return this.reply(
       'I got that key press. ' +
         (this.currentQuestion
           ? 'For this question: ' + this.currentQuestion.text
-          : 'Please tell me who is asking you for money, and what they asked you to do.')
+          : 'Please tell me what happened, in your own words.')
     );
   }
 
   /**
    * Caller talked over the agent. Twilio has already stopped playback.
-   * We do not advance the dialogue; the caller's next prompt is treated as
-   * their answer. We only note what was cut off so "repeat" stays honest.
+   * The caller has the floor: do not advance, do not answer over them,
+   * and treat their next prompt as them speaking first (see handleText).
+   * We only note what was cut off so "repeat" stays honest.
    */
   handleInterrupt(utteranceUntilInterrupt) {
     this.interrupted = true;
+    this.awaitingCallerAfterInterrupt = true;
+    this.silences = 0;
     if (utteranceUntilInterrupt) {
       this.lastSpoken = String(utteranceUntilInterrupt);
     }
     return { replies: [], endCall: false, interrupted: true };
   }
 
-  /** No speech detected for a while. Reprompt twice, then close politely. */
+  /**
+   * Patient silence handling. The relay waits a long time before calling
+   * this (see relay.js), and story stages get an extra chance, because
+   * a caller gathering their thoughts is not a caller who has finished.
+   */
   handleSilence() {
     this.silences += 1;
-    if (this.silences >= 3) {
+    const limit = this.stage === 'story' || this.stage === 'story-more' ? 4 : 3;
+    if (this.silences >= limit) {
       this.stage = 'done';
       return this.reply(
         'I have not heard anything, so I will end the call here. If someone is pressuring you to send money, stop, hang up, and call your bank on the number on your card. Goodbye.',
@@ -291,11 +418,16 @@ class ScamCheckEngine {
     }
     if (this.stage === 'story') {
       return this.reply(
-        'Take your time. In your own words: who is asking you for money, and what did they ask you to do?'
+        'I am still here, and I am listening. Take your time, then tell me what happened, in your own words.'
+      );
+    }
+    if (this.stage === 'story-more') {
+      return this.reply(
+        'Take your time. Please add anything else about what happened, or say "that is all" when you have finished, and then I will ask a few short checks.'
       );
     }
     if (this.currentQuestion) {
-      return this.reply('Still with me? ' + this.currentQuestion.text);
+      return this.reply('Still with me? Take your time. ' + this.currentQuestion.text);
     }
     return this.reply('Still with me? Say "repeat" to hear that again, or "Pidgin" for a Pidgin recap.');
   }
@@ -303,12 +435,18 @@ class ScamCheckEngine {
   handleUnclear() {
     this.reprompts += 1;
     if (this.reprompts >= 3) {
-      // Do not trap the caller in a loop. Move on with what we have.
+      // Do not trap the caller in a loop, but never conclude without
+      // hearing their story. In story stage, keep the floor open.
       if (this.stage === 'story') {
-        this.stage = 'questions';
-        const q = this.nextQuestion();
-        if (q) return this.reply('No problem, let me ask it differently. ' + q.text);
-        return this.giveVerdict();
+        this.reprompts = 0;
+        return this.reply(
+          'No problem, take your time. I am listening. When you are ready, tell me what happened, in your own words. For example, who contacted you, and what are they asking you to do?'
+        );
+      }
+      if (this.stage === 'story-more') {
+        return this.startQuestions(
+          'Thank you, I have heard your story. Now a few short checks, one at a time, before I give you any advice.'
+        );
       }
       if (this.stage === 'questions') {
         const next = this.nextQuestion();
@@ -318,7 +456,12 @@ class ScamCheckEngine {
     }
     if (this.stage === 'story') {
       return this.reply(
-        'Sorry, I did not catch that. Who is asking you for money, and what did they ask you to do? For example: "My bank called and told me to move money to a safe account."'
+        'Sorry, I did not catch that. Please tell me what happened, in your own words. Take your time. For example: "My bank called and told me to move money to a safe account."'
+      );
+    }
+    if (this.stage === 'story-more') {
+      return this.reply(
+        'Sorry, I did not catch that. Please add anything else about what happened, or say "that is all" when you have finished.'
       );
     }
     if (this.currentQuestion) {
@@ -330,17 +473,30 @@ class ScamCheckEngine {
     return this.reply('Sorry, I did not catch that. Say "repeat" to hear the verdict again.');
   }
 
-  acknowledge() {
+  /**
+   * Reflect the caller's own words back, without concluding anything.
+   * Hearing their complaint played back is how the caller knows they
+   * were actually heard before any check or advice.
+   */
+  reflectStory(text) {
+    const clean = String(text || '').replace(/\s+/g, ' ').replace(/"/g, '').trim();
+    const heard = clean.length > 220 ? clean.slice(0, 217).trimEnd() + '...' : clean;
+    let ack = 'Thank you for explaining. I heard you say: "' + heard + '"';
+    if (!/[.!?]$/.test(heard)) ack += '.';
     if (this.alreadySent) {
-      return 'Thank you for telling me. If money has already gone, act fast after this call: call your bank on the number on your card and ask about a recall or freeze.';
+      ack +=
+        ' If money has already gone, please act fast after this call: call your bank on the number on your card and ask about a recall or freeze.';
     }
-    if (this.flags.size >= 3) {
-      return 'Thank you. I am already hearing several warning signs, so please do not send anything yet. A few quick checks.';
-    }
-    if (this.flags.size >= 1) {
-      return 'Thank you. I heard at least one warning sign already, so please do not send anything yet. A few quick checks.';
-    }
-    return 'Thank you. Let me ask a few quick checks before you send anything.';
+    return ack;
+  }
+
+  /** Story is finished. Only now may check questions begin. */
+  startQuestions(prefix) {
+    this.stage = 'questions';
+    this.reprompts = 0;
+    const q = this.nextQuestion();
+    if (!q) return this.giveVerdict(prefix);
+    return this.reply((prefix ? prefix + ' ' : '') + q.text);
   }
 
   verdictLevel() {
@@ -351,6 +507,20 @@ class ScamCheckEngine {
   }
 
   giveVerdict(prefix) {
+    // Hard gate: never conclude before the caller has told their story
+    // and at least MIN_FOLLOWUPS key checks have been asked.
+    if (!this.readyForVerdict()) {
+      if (this.storyParts.length === 0) {
+        this.stage = 'story';
+        return this.reply(
+          'Before I can advise you, please tell me what happened, in your own words. Take your time. I am listening.'
+        );
+      }
+      return this.startQuestions(
+        prefix ||
+          'Thank you, I have heard your story. A few short checks first, before I give you any advice.'
+      );
+    }
     this.stage = 'done';
     const level = this.verdictLevel();
     const reasons = [...this.flags.values()]
@@ -419,4 +589,4 @@ class ScamCheckEngine {
   }
 }
 
-module.exports = { ScamCheckEngine, GREETING, QUESTIONS, parseYesNo };
+module.exports = { ScamCheckEngine, GREETING, QUESTIONS, CONFIRM_QUESTIONS, MIN_FOLLOWUPS, parseYesNo };

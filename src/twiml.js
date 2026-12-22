@@ -36,6 +36,12 @@ function buildTwiml(env = process.env, host) {
     env.TWILIO_HINTS ||
     'Zelle, gift card, wire transfer, Bitcoin, USDT, WhatsApp, one-time code, safe account, Pidgin';
 
+  // Caller-first turn taking: the caller can interrupt the greeting and
+  // any agent speech at any time, end-of-turn waits patiently through
+  // pauses while they tell their story (speechTimeout 3500ms, within
+  // Twilio's 600 to 5000 range), partial transcripts keep our silence
+  // timer from firing mid-story, and input during agent speech is
+  // reported so barging in is always heard.
   const attrs = [
     ['url', relayUrl],
     ['welcomeGreeting', GREETING],
@@ -47,6 +53,11 @@ function buildTwiml(env = process.env, host) {
     ['speechModel', speechModel],
     ['dtmfDetection', 'true'],
     ['interruptible', 'any'],
+    ['interruptSensitivity', env.TWILIO_INTERRUPT_SENSITIVITY || 'high'],
+    ['reportInputDuringAgentSpeech', 'any'],
+    ['ignoreBackchannel', 'false'],
+    ['partialPrompts', 'true'],
+    ['speechTimeout', env.TWILIO_SPEECH_TIMEOUT_MS || '3500'],
     ['profanityFilter', 'false'],
     ['hints', hints],
   ]
