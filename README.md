@@ -42,12 +42,16 @@ Architecture:
   including the welcome greeting with the not-a-bank disclaimer,
   `dtmfDetection`, `interruptible="any"`, voice/language/hints from env.
 - `src/relay.js`: Conversation Relay websocket protocol handler. Final
-  prompts drive the dialogue, partial prompts keep the agent silent while
-  the caller is mid-story, interrupts hand the floor to the caller
-  without advancing state, DTMF digits answer yes/no questions, and a
-  patient silence timer (25s in story stages, counted only after agent
-  speech should have finished) reprompts because Conversation Relay
-  sends no message while the caller is silent.
+  prompts drive the dialogue, partial prompts are promoted if no final
+  arrives, interrupts hand the floor to the caller without advancing
+  state, DTMF digits answer yes/no questions, and a patient silence
+  timer reprompts because Conversation Relay sends no message while
+  the caller is silent. Silence, provider errors and the verdict
+  itself NEVER end the call: the relay only sends Twilio's `end`
+  message on an explicit caller goodbye or an explicit close after a
+  complete verdict, and `<Connect>` carries an `action` URL
+  (`/voice/after`) so a dropped relay session reconnects the caller
+  instead of hanging up.
 - `src/engine.js`: transport-agnostic caller-first dialogue engine. Short
   greeting, full story intake with reflection and a chance to add more
   (say "that is all" to finish), then adaptive follow-up questions (who,
