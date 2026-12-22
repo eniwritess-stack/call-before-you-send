@@ -93,7 +93,7 @@ test('unclear answers reprompt, then move on instead of looping forever', async 
   assert.ok(r.replies.join(' ').length > 0);
 });
 
-test('silence reprompts once, then example, then ends politely', async () => {
+test('silence never ends the call, however long it lasts', async () => {
   const engine = new ScamCheckEngine();
   engine.greeting();
   let r = engine.handleSilence();
@@ -102,9 +102,66 @@ test('silence reprompts once, then example, then ends politely', async () => {
   r = engine.handleSilence();
   assert.equal(r.endCall, false);
   assert.match(r.replies.join(' '), /For example/i);
-  r = engine.handleSilence();
+  // Live bug: the third silence used to hang up. It must not, ever.
+  for (let i = 0; i < 6; i += 1) {
+    r = engine.handleSilence();
+    assert.equal(r.endCall, false, `silence ${i + 3} ended the call`);
+    assert.equal(engine.stage, 'story');
+    assert.ok(r.replies.join(' ').length > 0);
+  }
+});
+
+test('only an explicit goodbye ends the call, at any stage', async () => {
+  const early = new ScamCheckEngine();
+  early.greeting();
+  const r = await early.handleText('goodbye');
   assert.equal(r.endCall, true);
-  assert.match(r.replies.join(' '), /goodbye/i);
+  assert.equal(r.endReason, 'caller-goodbye');
+
+  // Words like stop, hang up, bye and that is all inside a story or
+  // an answer are content, not a goodbye, and must not end the call.
+  const engine = new ScamCheckEngine();
+  let reply = await engine.handleText(
+    'A man from my bank told me to stop asking questions, not to hang up, and to move money to a safe account. He said that is all I need to do, bye for now he said.'
+  );
+  assert.equal(reply.endCall, false);
+  assert.equal(engine.stage, 'story-more');
+  reply = await engine.handleText('that is all');
+  assert.equal(reply.endCall, false);
+  assert.equal(engine.stage, 'questions');
+  reply = await engine.handleText('stop');
+  assert.equal(reply.endCall, false);
+  assert.match(reply.replies.join(' '), /still here/i);
+  reply = await engine.handleText('they told me not to hang up and to keep it secret, yes');
+  assert.equal(reply.endCall, false);
+});
+
+test('verdict and post-verdict silence never end; explicit close does', async () => {
+  const engine = new ScamCheckEngine();
+  await engine.handleText(
+    'A man claiming to be my bank called, told me to move money to a safe account by wire transfer right now, keep it secret, and stay on the phone.'
+  );
+  await engine.handleText('that is all');
+  let guard = 0;
+  let current;
+  while (engine.stage !== 'done' && guard < 12) {
+    current = await engine.handleText('yes');
+    guard += 1;
+  }
+  assert.equal(engine.stage, 'done');
+  assert.ok(engine.verdict);
+  // The verdict itself must not end the call.
+  assert.equal(current.endCall, false);
+  assert.match(current.replies.join(' '), /stay on the line/i);
+  for (let i = 0; i < 4; i += 1) {
+    const r = engine.handleSilence();
+    assert.equal(r.endCall, false, 'post-verdict silence ended the call');
+  }
+  const pidgin = await engine.handleText('Pidgin');
+  assert.equal(pidgin.endCall, false);
+  const close = await engine.handleText('that is all, thank you');
+  assert.equal(close.endCall, true);
+  assert.equal(close.endReason, 'verdict-complete-caller-close');
 });
 
 test('interrupt does not advance the dialogue', async () => {

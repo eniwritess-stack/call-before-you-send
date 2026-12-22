@@ -59,7 +59,7 @@ function connect(port) {
             });
           });
         },
-        waitForEnd(timeoutMs = 4000) {
+        waitForEnd(timeoutMs = 12000) {
           const found = messages.find((m) => m.type === 'end');
           if (found) return Promise.resolve(found);
           return new Promise((res, rej) => {
@@ -132,6 +132,7 @@ test('full scam call over the relay websocket ends with likely-scam verdict', as
   const end = await call.waitForEnd();
   const handoff = JSON.parse(end.handoffData);
   assert.equal(handoff.verdict, 'likely-scam');
+  assert.equal(handoff.reason, 'verdict-complete-caller-close');
 });
 
 test('full safe call over the relay websocket ends probably fine', async (t) => {
@@ -254,5 +255,75 @@ test('voice webhook returns ConversationRelay TwiML with greeting', async (t) =>
   assert.ok(!xml.includes('reportInputDuringAgentSpeech'), 'invalid boolean attr removed');
   assert.ok(!xml.includes('interruptSensitivity'), 'unproven attr removed');
   assert.match(xml, /Take your time/);
+  // Without an action URL any relay session end drops the call.
+  assert.match(xml, /<Connect action="https:\/\/[^"]+\/voice\/after\?attempt=0" method="POST">/);
   assert.ok(!xml.includes('—'), 'TwiML contains an em dash');
+});
+
+test('twilio error message recovers out loud and never ends the call', async (t) => {
+  const port = await startServer(t);
+  const call = await connect(port);
+  t.after(() => call.ws.close());
+  setup(call);
+  prompt(call, 'A stranger on WhatsApp promised guaranteed profit if I send Bitcoin today.');
+  await call.waitForText(/I heard you say/i);
+
+  call.send({ type: 'error', description: 'TTS provider failure (simulated)' });
+  const spoken = await call.waitForText(/call has not ended/i);
+  assert.match(spoken, /brief problem on my side/i);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(call.messages.filter((m) => m.type === 'end').length, 0);
+
+  // Dialogue still works after the error.
+  prompt(call, 'that is all');
+  await call.waitForText(/heard your full story/i);
+  assert.equal(call.messages.filter((m) => m.type === 'end').length, 0);
+});
+
+test('voice/after reconnects on failure, hangs up only on explicit end', async (t) => {
+  const port = await startServer(t);
+  const post = (path, params) =>
+    fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+    }).then((r) => r.text());
+
+  // Provider failure: reconnect with a recovery greeting, attempt 1.
+  let xml = await post('/voice/after?attempt=0', {
+    SessionStatus: 'failed',
+    ErrorCode: '64105',
+  });
+  assert.match(xml, /<ConversationRelay/);
+  assert.match(xml, /we got cut off/i);
+  assert.match(xml, /attempt=1/);
+  assert.doesNotMatch(xml, /<Hangup/);
+
+  // Mid-call failure reported as ended WITH an error code: reconnect.
+  xml = await post('/voice/after?attempt=1', {
+    SessionStatus: 'ended',
+    ErrorCode: '64106',
+  });
+  assert.match(xml, /<ConversationRelay/);
+  assert.match(xml, /attempt=2/);
+
+  // Explicit goodbye: hang up, no reconnect.
+  xml = await post('/voice/after?attempt=0', {
+    SessionStatus: 'ended',
+    HandoffData: JSON.stringify({ reason: 'caller-goodbye' }),
+  });
+  assert.match(xml, /<Hangup/);
+  assert.doesNotMatch(xml, /<ConversationRelay/);
+
+  // Caller already hung up: hang up.
+  xml = await post('/voice/after?attempt=0', { SessionStatus: 'completed' });
+  assert.match(xml, /<Hangup/);
+
+  // Reconnect cap: a hard failure cannot loop forever.
+  xml = await post('/voice/after?attempt=2', {
+    SessionStatus: 'failed',
+    ErrorCode: '64105',
+  });
+  assert.match(xml, /<Hangup/);
+  assert.doesNotMatch(xml, /<ConversationRelay/);
 });
