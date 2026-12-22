@@ -3,7 +3,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { buildTwiml, buildGoodbyeTwiml } = require('./twiml');
+const { buildTwiml, buildGoodbyeTwiml, RECONNECT_GREETING } = require('./twiml');
 const { handleConnection } = require('./relay');
 
 const PORT = Number(process.env.PORT || 8080);
@@ -71,11 +71,55 @@ function createServer(env = process.env) {
     }
 
     if (path === '/voice/after') {
-      // Optional <Connect> action callback target. Not wired into the
-      // default TwiML; available if the operator adds action="/voice/after".
-      await readBody(req);
+      // <Connect> action callback: Twilio lands here whenever a relay
+      // session ends, for any reason. This is the last line of defence
+      // against a call that "keeps ending":
+      //   completed            caller hung up, nothing to do
+      //   ended + our reason   explicit goodbye, hang up politely
+      //   failed / other       provider or socket failure, reconnect
+      //                        the caller instead of dropping them
+      // Reconnects are capped so a hard failure cannot loop forever.
+      const body = req.method === 'POST' ? await readBody(req) : '';
+      if (!validateSignature(req, body, env)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Invalid Twilio signature');
+        return;
+      }
+      const params = new URLSearchParams(body);
+      const query = new URLSearchParams((req.url || '').split('?')[1] || '');
+      const attempt = Number(query.get('attempt') || 0);
+      const status = params.get('SessionStatus') || '';
+      const errorCode = params.get('ErrorCode') || '';
+      let reason = '';
+      try {
+        reason =
+          JSON.parse(params.get('HandoffData') || params.get('handoffData') || '{}')
+            .reason || '';
+      } catch (_err) {
+        reason = '';
+      }
+      console.log(
+        '[voice/after]',
+        JSON.stringify({ status, errorCode: errorCode || null, reason: reason || null, attempt })
+      );
       res.writeHead(200, { 'Content-Type': 'text/xml' });
-      res.end(buildGoodbyeTwiml());
+      // 'ended' with no ErrorCode means our own end message ended the
+      // session, which only happens on an explicit goodbye. 'ended'
+      // WITH an ErrorCode, or 'failed', is a provider failure.
+      const explicitEnd =
+        reason === 'caller-goodbye' ||
+        reason === 'verdict-complete-caller-close' ||
+        (status === 'ended' && !errorCode);
+      if (status === 'completed' || explicitEnd || attempt >= 2) {
+        res.end(buildGoodbyeTwiml());
+        return;
+      }
+      res.end(
+        buildTwiml(env, req.headers.host, {
+          attempt: attempt + 1,
+          greeting: RECONNECT_GREETING,
+        })
+      );
       return;
     }
 

@@ -24,9 +24,22 @@ function escapeXml(value) {
  * before the demo call; an unsupported voice/language pair returns
  * error 64106 and the greeting will not play.
  */
-function buildTwiml(env = process.env, host) {
+const RECONNECT_GREETING =
+  'Sorry, we got cut off for a moment. I am still here, and I will not decide anything until you finish. ' +
+  'Please tell me what happened, in your own words. Take your time.';
+
+function buildTwiml(env = process.env, host, options = {}) {
   const publicHost = env.PUBLIC_HOST || host || 'localhost:8080';
   const relayUrl = env.CONVERSATION_RELAY_URL || `wss://${publicHost}/relay`;
+  const attempt = Number(options.attempt || 0);
+  // The action URL is what keeps a dropped session from dropping the
+  // call. Without it, ANY relay session end (provider error, socket
+  // drop, our end message) simply hangs up. With it, Twilio asks
+  // /voice/after what to do next: reconnect on failure, hang up only
+  // on an explicit goodbye or when the caller already hung up.
+  const actionUrl =
+    env.CONVERSATION_RELAY_ACTION_URL ||
+    `https://${publicHost}/voice/after?attempt=${attempt}`;
   const voice = env.TWILIO_VOICE || 'en-US-Wavenet-D';
   const ttsProvider = env.TWILIO_TTS_PROVIDER || 'Google';
   const language = env.TWILIO_LANGUAGE || 'en-US';
@@ -45,7 +58,7 @@ function buildTwiml(env = process.env, host) {
   // relay promotes a buffered partial if no final arrives.
   const attrs = [
     ['url', relayUrl],
-    ['welcomeGreeting', GREETING],
+    ['welcomeGreeting', options.greeting || GREETING],
     ['welcomeGreetingInterruptible', 'any'],
     ['ttsProvider', ttsProvider],
     ['voice', voice],
@@ -64,7 +77,7 @@ function buildTwiml(env = process.env, host) {
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Connect>
+  <Connect action="${escapeXml(actionUrl)}" method="POST">
     <ConversationRelay
       ${attrs}>
       <Parameter name="app" value="call-before-you-send" />
@@ -82,4 +95,4 @@ function buildGoodbyeTwiml() {
 </Response>`;
 }
 
-module.exports = { buildTwiml, buildGoodbyeTwiml, escapeXml };
+module.exports = { buildTwiml, buildGoodbyeTwiml, escapeXml, RECONNECT_GREETING };

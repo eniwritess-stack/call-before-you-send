@@ -114,7 +114,29 @@ const NO = /\b(no|nope|nah|not really|never|they (are not|did not|didn'?t|don'?t
 const UNCLEAR = /^(\s|um+|uh+|erm+|hmm+|i don'?t know|not sure|maybe|what|huh|sorry|pardon|repeat)[\s.?!]*$/i;
 const PIDGIN_ASK = /\b(pidgin|naija|broken english)\b/i;
 const REPEAT_ASK = /\b(repeat|say (that|it) again|come again|didn'?t (hear|catch)|what did you say)\b/i;
-const STOP_ASK = /\b(stop|end (the )?call|hang up|goodbye|bye|that'?s all|no thanks)\b/i;
+// The call may ONLY end when the caller explicitly says goodbye / asks
+// to end, or after a complete verdict when the caller explicitly closes.
+// A broad pattern here was a live bug: ordinary answers containing
+// "stop", "hang up", "bye" or "that's all" (for example "they told me
+// not to hang up") ended the call mid-conversation. So an explicit
+// goodbye must be a short utterance that is itself the goodbye, never
+// a word buried in a story or an answer.
+const GOODBYE_PHRASE =
+  /^(please )?(goodbye|bye|bye bye|end (the )?call|hang up|i (want|need|have) to (go|hang up|end( the call)?)|i'?m (going|done),? (thanks|thank you|goodbye)|(that'?s|that is) all,? (thanks|thank you|goodbye)|thank(s| you),? goodbye|no thanks,? goodbye|okay,? goodbye|ok,? goodbye)[.! ]*$/i;
+// After a verdict, these short closings also count as the caller
+// explicitly closing the conversation.
+const POST_VERDICT_CLOSE =
+  /^(that'?s (all|it|everything)|that is (all|it|everything)|no thanks|no thank you|thank(s| you)( very much)?|i'?m done|done|finished|nothing (else|more)|no more)[.! ]*$/i;
+
+function isExplicitGoodbye(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (GOODBYE_PHRASE.test(t)) return true;
+  // "Okay thank you, goodbye" style: the word goodbye in a short
+  // utterance is a goodbye. In a long story it is just a word.
+  const words = t.split(/\s+/).filter(Boolean).length;
+  return words <= 8 && /\bgoodbye\b/i.test(t);
+}
 const ALREADY_SENT = /\b(already (sent|paid|transferred|gave)|i (sent|paid) (it|them|the money)|money (has|is) (gone|sent))\b/i;
 // Caller signals they have finished telling their story.
 const STORY_DONE = /^(that'?s (all|it|everything)|that is (all|it|everything)|i'?m done|i am done|done|finished|nothing (else|more)|no more|no,? that'?s (all|it)|correct|that'?s right|yes,? that'?s (all|right|correct)|go ahead|continue|ask (me|your questions)|you can ask)\b/i;
@@ -155,6 +177,10 @@ class ScamCheckEngine {
     this.awaitingCallerAfterInterrupt = false;
     this.alreadySent = false;
     this.verdict = null;
+    // Set only on the two allowed endings: 'caller-goodbye' or
+    // 'verdict-complete-caller-close'. The relay refuses to send the
+    // Twilio end message without one of these.
+    this.endReason = null;
   }
 
   greeting() {
@@ -244,11 +270,38 @@ class ScamCheckEngine {
 
     if (!text || UNCLEAR.test(text)) return this.handleUnclear();
 
-    if (STOP_ASK.test(text) && this.stage !== 'story' && this.stage !== 'story-more') {
+    // Allowed ending 1: the caller explicitly says goodbye, at any
+    // stage. Nothing else in this engine may end the call.
+    if (isExplicitGoodbye(text)) {
+      this.endReason =
+        this.stage === 'done' && this.verdict
+          ? 'verdict-complete-caller-close'
+          : 'caller-goodbye';
       this.stage = 'done';
       return this.reply(
-        'Okay, I will end here. Remember: if anyone rushes you to send money, stop and verify first. Stay safe. Goodbye.',
-        { endCall: true }
+        this.verdict
+          ? 'Thank you for calling. Stay safe. Goodbye.'
+          : 'Okay. Remember: if anyone rushes you to send money, stop and verify first. Stay safe. Goodbye.',
+        { endCall: true, endReason: this.endReason }
+      );
+    }
+
+    // Allowed ending 2: verdict already given in full, and the caller
+    // explicitly closes ("that is all", "no thanks", "thank you").
+    if (this.stage === 'done' && this.verdict && POST_VERDICT_CLOSE.test(text)) {
+      this.endReason = 'verdict-complete-caller-close';
+      return this.reply('Thank you for calling. Stay safe. Goodbye.', {
+        endCall: true,
+        endReason: this.endReason,
+      });
+    }
+
+    // A bare "stop" is not a goodbye. It usually means stop talking,
+    // so check what they want instead of hanging up on them.
+    if (/^(please )?stop[.! ]*$/i.test(text)) {
+      return this.reply(
+        'Okay, I will pause. I am still here whenever you are ready. ' +
+          this.stagePrompt()
       );
     }
 
@@ -350,8 +403,10 @@ class ScamCheckEngine {
 
     if (this.stage === 'done') {
       if (PIDGIN_ASK.test(text)) return this.reply(this.pidginRecap());
+      // The verdict alone never ends the call. Stay on the line until
+      // the caller explicitly closes.
       return this.reply(
-        'If you want, say "Pidgin" and I will recap in Pidgin. Or say "repeat" to hear the verdict again. Otherwise, stay safe, and goodbye.',
+        'I am still here. Say "Pidgin" for a Pidgin recap, "repeat" to hear the verdict again, or "goodbye" when you are ready to end.',
         { endCall: false }
       );
     }
@@ -408,23 +463,20 @@ class ScamCheckEngine {
    */
   handleSilence() {
     this.silences += 1;
-    // Never loop "I am listening": one reprompt, one example prompt,
-    // then end (story) or move on (story already heard).
+    // Silence NEVER ends the call. Live test 22 Dec 2026: the old
+    // three-silence limit hung up on a caller whose speech was not
+    // registering, which felt like the call "kept ending". Reprompt
+    // gently, vary the wording, and stay on the line. The relay
+    // backs off the interval between reprompts.
     if (this.stage === 'story-more' && this.silences >= 2) {
+      // Story already heard, so moving to checks is safe. This is
+      // progress, not an ending.
       return this.startQuestions(
         'Thank you, I have heard your story. Now a few short checks, one at a time, before I give you any advice.'
       );
     }
-    const limit = 3;
-    if (this.silences >= limit) {
-      this.stage = 'done';
-      return this.reply(
-        'I have not heard anything, so I will end the call here. If someone is pressuring you to send money, stop, hang up, and call your bank on the number on your card. Goodbye.',
-        { endCall: true }
-      );
-    }
     if (this.stage === 'story') {
-      if (this.silences >= 2) {
+      if (this.silences % 2 === 0) {
         return this.reply(
           'Please tell me in one or two sentences. For example: "My bank called and told me to move money to a safe account." What happened to you?'
         );
@@ -438,10 +490,40 @@ class ScamCheckEngine {
         'Take your time. Please add anything else about what happened, or say "that is all" when you have finished, and then I will ask a few short checks.'
       );
     }
+    if (this.stage === 'done') {
+      return this.reply(
+        'I am still here. Say "Pidgin" for a Pidgin recap, "repeat" to hear the verdict again, or "goodbye" when you are ready to end.'
+      );
+    }
     if (this.currentQuestion) {
       return this.reply('Still with me? Take your time. ' + this.currentQuestion.text);
     }
-    return this.reply('Still with me? Say "repeat" to hear that again, or "Pidgin" for a Pidgin recap.');
+    return this.reply('Still with me? ' + this.stagePrompt());
+  }
+
+  /** Where the conversation is, as a prompt the caller can answer. */
+  stagePrompt() {
+    if (this.stage === 'story') {
+      return 'Please tell me what happened, in your own words. Take your time.';
+    }
+    if (this.stage === 'story-more') {
+      return 'Please add anything else about what happened, or say "that is all" when you have finished.';
+    }
+    if (this.stage === 'questions' && this.currentQuestion) {
+      return this.currentQuestion.text;
+    }
+    if (this.stage === 'done') {
+      return 'Say "Pidgin" for a Pidgin recap, "repeat" to hear the verdict again, or "goodbye" when you are ready to end.';
+    }
+    return 'Please tell me what happened, in your own words.';
+  }
+
+  /** Spoken after a transport or provider error. Never an ending. */
+  recoveryPrompt() {
+    return (
+      'Sorry, I had a brief problem on my side. I am still here, and the call has not ended. ' +
+      this.stagePrompt()
+    );
   }
 
   handleUnclear() {
@@ -561,7 +643,7 @@ class ScamCheckEngine {
     }
 
     parts.push(this.nextSteps(level));
-    parts.push('Say "Pidgin" for a short Pidgin recap, press 0 for the same, or say "repeat" to hear this again.');
+    parts.push('Say "Pidgin" for a short Pidgin recap, press 0 for the same, "repeat" to hear this again, or "goodbye" when you are ready to end. I will stay on the line until you do.');
     return this.reply(parts.join(' '));
   }
 
@@ -597,8 +679,15 @@ class ScamCheckEngine {
 
   reply(text, opts = {}) {
     this.lastSpoken = text;
-    return { replies: [text], endCall: Boolean(opts.endCall) };
+    return {
+      replies: [text],
+      endCall: Boolean(opts.endCall),
+      endReason: opts.endCall ? opts.endReason || this.endReason : null,
+    };
   }
 }
 
-module.exports = { ScamCheckEngine, GREETING, QUESTIONS, CONFIRM_QUESTIONS, MIN_FOLLOWUPS, parseYesNo };
+module.exports = {
+  ScamCheckEngine, GREETING, QUESTIONS, CONFIRM_QUESTIONS, MIN_FOLLOWUPS,
+  parseYesNo, isExplicitGoodbye,
+};

@@ -32,6 +32,15 @@ const STAGE_SILENCE_MS = {
   done: 20000,
 };
 const PARTIAL_PROMOTE_MS = Number(process.env.PARTIAL_PROMOTE_MS || 1800);
+// The ONLY reasons this relay may send Twilio's end message. Anything
+// else claiming endCall is a bug and is converted into a recovery
+// prompt, because a call that "keeps ending" is the worst failure
+// this hotline can have. Silence, errors and the verdict itself are
+// never endings.
+const ALLOWED_END_REASONS = new Set([
+  'caller-goodbye',
+  'verdict-complete-caller-close',
+]);
 
 function estimateSpeechMs(text) {
   const chars = String(text || '').length;
@@ -85,6 +94,7 @@ function handleConnection(ws, req, options = {}) {
   let ended = false;
   let callSid = null;
   let queue = Promise.resolve();
+  let lastErrorAt = 0;
 
   function log(event, extra = {}) {
     console.log('[relay]', JSON.stringify({
@@ -126,35 +136,76 @@ function handleConnection(ws, req, options = {}) {
     if (silenceTimer.unref) silenceTimer.unref();
   }
 
+  function silenceBackoffMs() {
+    // Repeated silence reprompts get further apart, never terminal.
+    return Math.min(engine.silences || 0, 4) * 5000;
+  }
+
   async function speak(result) {
     if (!result || ended) return;
-    const replies = result.replies || [];
+    let replies = result.replies || [];
+    let endCall = Boolean(result.endCall);
+    if (endCall && !ALLOWED_END_REASONS.has(result.endReason)) {
+      // Defence in depth: an unapproved ending becomes a recovery
+      // prompt and the call stays up.
+      log('blocked-unapproved-end', { endReason: String(result.endReason || 'none') });
+      endCall = false;
+      replies = [engine.recoveryPrompt()];
+    }
     for (const reply of replies) {
       const tokens = tokenize(reply);
       tokens.forEach((token, i) => sendText(ws, token, { last: i === tokens.length - 1 }));
     }
-    if (result.endCall) {
+    if (endCall) {
       ended = true;
       clearSilence();
       clearPartial();
-      setTimeout(() => {
+      log('ending', { endReason: result.endReason });
+      // Let the closing words actually play before ending the
+      // session. The old fixed 400ms cut the goodbye off, which
+      // sounded like the call dropping.
+      const delay =
+        typeof options.endDelayMs === 'number'
+          ? options.endDelayMs
+          : estimateSpeechMs(replies.join(' '));
+      const timer = setTimeout(() => {
         sendEnd(ws, {
-          reason: 'conversation-complete',
+          reason: result.endReason,
           verdict: engine.verdict ? engine.verdict.level : null,
           score: engine.score(),
         });
-      }, 400).unref?.();
+      }, delay);
+      if (timer.unref) timer.unref();
       return;
     }
-    armSilence(estimateSpeechMs(replies.join(' ')) + baseSilenceMs());
+    armSilence(estimateSpeechMs(replies.join(' ')) + baseSilenceMs() + silenceBackoffMs());
+  }
+
+  /** Provider/transport error: recover out loud, never end. */
+  function recoverFromError(kind) {
+    if (ended) return;
+    const now = Date.now();
+    log('error-recovery', { kind });
+    if (now - lastErrorAt < 10000) {
+      // Throttle: a burst of errors must not talk over the caller.
+      armSilence();
+      return;
+    }
+    lastErrorAt = now;
+    enqueue(async () => speak({ replies: [engine.recoveryPrompt()], endCall: false }));
   }
 
   function enqueue(fn) {
     queue = queue.then(fn).catch((err) => {
       console.error('[relay] handler error:', err && err.message);
       if (!ended) {
-        sendText(ws, 'Sorry, something went wrong on my side. Please do not send any money until you have verified the request yourself.');
-        armSilence();
+        // Recover in place: say so, re-prompt for the current stage,
+        // and keep listening. An internal error never ends the call.
+        const text =
+          engine.recoveryPrompt() +
+          ' Please do not send any money until you have verified the request yourself.';
+        sendText(ws, text);
+        armSilence(estimateSpeechMs(text) + baseSilenceMs());
       }
     });
     return queue;
@@ -248,7 +299,16 @@ function handleConnection(ws, req, options = {}) {
         break;
       }
       case 'error': {
+        // Mid-call TTS/provider failure: Twilio keeps the call up and
+        // expects the server to decide. We recover out loud and stay
+        // on the line instead of ending or going silent.
         console.error('[relay] Twilio error:', msg.description || 'unknown');
+        recoverFromError('twilio-error');
+        break;
+      }
+      case 'info': {
+        // agentSpeaking / clientSpeaking / tokensPlayed notices.
+        log('info', { name: String(msg.name || '').slice(0, 30) });
         break;
       }
       default:
@@ -265,8 +325,10 @@ function handleConnection(ws, req, options = {}) {
   });
   ws.on('error', (err) => {
     console.error('[relay] socket error:', err && err.message);
-    clearSilence();
-    clearPartial();
+    // Do not tear down timers or mark ended on a socket error. If the
+    // socket is still open, recover out loud; if Twilio closes it,
+    // the <Connect> action URL reconnects the caller (see twiml.js).
+    if (!ended && ws.readyState === ws.OPEN) recoverFromError('socket-error');
   });
 
   return { engine, getCallSid: () => callSid };
@@ -275,4 +337,5 @@ function handleConnection(ws, req, options = {}) {
 module.exports = {
   handleConnection, tokenize, sendText, sendEnd,
   estimateSpeechMs, STAGE_SILENCE_MS, PARTIAL_PROMOTE_MS, normalize, isSubstantive,
+  ALLOWED_END_REASONS,
 };
